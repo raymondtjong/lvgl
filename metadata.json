@@ -1,0 +1,6 @@
+{
+  "name": "Q-Panel LVGL HMI",
+  "description": "Simulator layar sentuh LVGL ESP32 untuk pendaftaran wajah baru dengan keyboard virtual interaktif, telemetri sensor, dan kode firmware C++ siap pakai.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

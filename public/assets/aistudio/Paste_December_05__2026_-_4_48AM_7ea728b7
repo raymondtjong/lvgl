@@ -1,0 +1,762 @@
+/*
+ * X-Long Q — Companion OS v2 (Monochrome + Red Bento-Box UI, LVGL v8.3.x)
+ * Hardware  : Waveshare ESP32-S3-Touch-LCD-7 (800x480 RGB565 + CH422G + GT911 + 8MB OPI PSRAM)
+ * Backend   : NVIDIA Jetson Orin NX -> http://192.168.1.10:5002
+ *
+ * Palette (Strict Triage Monochrome + Crimson Red):
+ *   - Background : #08080A (Pure Deep Black)
+ *   - Bento Card : #121316 (Dark Charcoal) / #0B0C0E (Sub-card)
+ *   - Text/Base  : #FFFFFF (White), #D4D4D8 (Light Gray), #8E929C (Dark Gray)
+ *   - Accent     : #EF233C (Signal Crimson Red)
+ *
+ * Custom Poppins Font Support:
+ *   - Generate `ui_font_poppins_14.c`, `_16.c`, `_20.c`, `_28.c` at https://lvgl.io/tools/fontconverter
+ *     (4 bpp anti-aliased, ASCII 0x20-0x7E + degree 0xB0), place in this sketch folder,
+ *     and uncomment `#define USE_CUSTOM_POPPINS` below!
+ */
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <ArduinoJson.h>
+#include <Arduino_GFX_Library.h>
+#include <lvgl.h>
+#include <math.h>
+
+// Uncomment after adding converted Poppins .c font files into this folder:
+// #define USE_CUSTOM_POPPINS
+#ifdef USE_CUSTOM_POPPINS
+  LV_FONT_DECLARE(ui_font_poppins_12);
+  LV_FONT_DECLARE(ui_font_poppins_14);
+  LV_FONT_DECLARE(ui_font_poppins_20);
+  LV_FONT_DECLARE(ui_font_poppins_28);
+  #define FONT_XS (&ui_font_poppins_12)
+  #define FONT_SM (&ui_font_poppins_14)
+  #define FONT_LG (&ui_font_poppins_20)
+  #define FONT_XL (&ui_font_poppins_28)
+#else
+  #define FONT_XS (&lv_font_montserrat_12)
+  #define FONT_SM (&lv_font_montserrat_14)
+  #define FONT_LG (&lv_font_montserrat_20)
+  #define FONT_XL (&lv_font_montserrat_28)
+#endif
+
+// ===================== DEFAULT WIFI & JETSON =====================
+char g_wifi_ssid[40] = "ISI_NAMA_WIFI_KAMU";
+char g_wifi_pass[40] = "ISI_PASSWORD_WIFI_KAMU";
+const char* JETSON_HOST = "192.168.1.10";
+const int   JETSON_PORT = 5002;
+
+// ===================== WAVESHARE ESP32-S3-TOUCH-LCD-7 PINS =====================
+#define SCREEN_W    800
+#define SCREEN_H    480
+#define I2C_SDA_PIN 8
+#define I2C_SCL_PIN 9
+#define TP_INT_PIN  4
+
+#define CH422G_REG_MODE 0x24
+#define CH422G_REG_OUT  0x38
+#define GT911_ADDR1     0x5D
+#define GT911_ADDR2     0x14
+
+Arduino_ESP32RGBPanel* rgbpanel = new Arduino_ESP32RGBPanel(
+    5 /* DE */, 3 /* VSYNC */, 46 /* HSYNC */, 7 /* PCLK */,
+    1 /* R3 */, 2 /* R4 */, 42 /* R5 */, 41 /* R6 */, 40 /* R7 */,
+    39 /* G2 */, 0 /* G3 */, 45 /* G4 */, 48 /* G5 */, 47 /* G6 */, 21 /* G7 */,
+    14 /* B3 */, 38 /* B4 */, 18 /* B5 */, 17 /* B6 */, 10 /* B7 */,
+    0, 8, 4, 8,  0, 8, 4, 8,  1, 16000000
+);
+Arduino_RGB_Display* gfx = new Arduino_RGB_Display(SCREEN_W, SCREEN_H, rgbpanel, 0, true);
+
+// ===================== STRICT TRIAGE MONOCHROME + RED PALETTE =====================
+#define C_BLACK   lv_color_hex(0x08080A)
+#define C_BENTO   lv_color_hex(0x121316)
+#define C_SUB     lv_color_hex(0x0B0C0E)
+#define C_IDLE    lv_color_hex(0x1B1C21)
+#define C_BORDER  lv_color_hex(0x23252C)
+#define C_WHITE   lv_color_hex(0xFFFFFF)
+#define C_LGRAY   lv_color_hex(0xD4D4D8)
+#define C_DGRAY   lv_color_hex(0x8E929C)
+#define C_RED     lv_color_hex(0xEF233C)
+
+// ===================== SHARED TELEMETRY & COMMAND QUEUE =====================
+struct Telemetry {
+  bool online = false, demo = true;
+  char net_type[12] = "WIFI";
+  char net_ssid[32] = "-";
+  int  net_rssi = 0;
+
+  // Services (#7)
+  bool svc_vis = true, svc_ear = true, svc_wake = true, svc_tts = true, svc_face = true, svc_fus = true;
+  bool hand_sim_mode = false;
+
+  // DDSM115 + Driver HAT A (#5)
+  float speed_ms = 0.0f;
+  int rpm_l = 0, rpm_r = 0, ddsm_temp = 30;
+
+  // Daly BMS 8S + Daily Wh (#6)
+  float soc = 85.0f, pack_v = 26.5f, cur_a = -2.2f, pwr_w = 58.0f, today_wh = 0.0f, runtime_h = 9.0f;
+  int delta_mv = 6, cells_mv[8] = {3317, 3319, 3321, 3320, 3317, 3315, 3316, 3318};
+  float days7_wh[7] = {0};
+
+  // Fusion .ino + SLAM (#4)
+  bool motion_ok = false;
+  float f_m = 0.34f, l_m = 0.88f, r_m = 1.12f, b_m = 1.84f, imu_r = 1.2f, imu_p = -0.8f;
+
+  // 60GHz SEN0623 + Thermal MI0802 (#10)
+  int bpm = 74, breath_rpm = 16, sleep_score = 88;
+  float body_c = 36.6f;
+  char subject[28] = "Raymond";
+
+  // Tasks & Schedule (#11)
+  char cur_task[44] = "Standby Penjaga Ruangan";
+  char nxt_task[48] = "Belum ada jadwal obat/makan";
+  char faces_str[48] = "Raymond";
+  int captured_photos = 0;
+
+  // Jetson RAM/Temp
+  float cpu_c = 50.0f, ram_avail = 7.3f, ram_tot = 15.3f;
+  char owner_nick[20] = "Ray";
+} T;
+
+struct PendingPost {
+  bool pending = false;
+  char endpoint[40] = "";
+  char json_body[160] = "";
+} PCMD;
+
+SemaphoreHandle_t mtx;
+uint8_t gt911_addr = GT911_ADDR1;
+static lv_disp_draw_buf_t draw_buf;
+static lv_color_t *buf1 = nullptr, *buf2 = nullptr;
+
+// UI Handles
+lv_obj_t *nav_btns[6], *pages[6];
+lv_obj_t *lbl_hdr_state, *box_hdr_state, *lbl_hdr_net, *lbl_hdr_owner;
+// Page 0: Overview
+lv_obj_t *lbl_spd, *lbl_rpm, *lbl_lf, *lbl_lb, *lbl_ll, *lbl_lr, *lbl_imu_top, *dot_slam_obs;
+lv_obj_t *lbl_cur_task, *lbl_nxt_task, *lbl_ram_mini, *svc_pills[6];
+lv_obj_t *lbl_bms_soc, *lbl_bms_w, *lbl_bms_wh, *lbl_bpm_mini, *lbl_body_mini;
+// Page 1: 60GHz Vitals & Thermal
+lv_obj_t *lbl_vit_subj, *lbl_bpm_big, *lbl_brpm_big, *lbl_sleep_big, *lbl_thm_body, *btn_sleep_watch;
+bool g_sleep_watch = false;
+// Page 2: Camera & Hand-Sim Eco-RAM
+lv_obj_t *lbl_photo_cnt, *dd_yolo_label, *lbl_sim_ram, *btn_hand_sim;
+// Page 3: Tasks & Schedule
+lv_obj_t *lbl_task_active, *lbl_faces_enrolled, *lbl_sched_next;
+// Page 4: BMS 8S & Daily Wh Chart
+lv_obj_t *chart_wh, *lbl_wh_today_big, *lbl_cells_8[8];
+lv_chart_series_t *ser_wh;
+
+void queue_post(const char* ep, const char* body) {
+  if (xSemaphoreTake(mtx, pdMS_TO_TICKS(30))) {
+    strlcpy(PCMD.endpoint, ep, sizeof(PCMD.endpoint));
+    strlcpy(PCMD.json_body, body, sizeof(PCMD.json_body));
+    PCMD.pending = true;
+    xSemaphoreGive(mtx);
+  }
+}
+
+// ===================== WAVESHARE CH422G & GT911 =====================
+void ch422g_write(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(reg); Wire.write(val); Wire.endTransmission();
+}
+
+void init_panel_io() {
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 400000);
+  pinMode(TP_INT_PIN, OUTPUT); digitalWrite(TP_INT_PIN, LOW);
+  ch422g_write(CH422G_REG_MODE, 0x01);
+  ch422g_write(CH422G_REG_OUT, 0x00); delay(50);
+  ch422g_write(CH422G_REG_OUT, 0x1E); delay(100);
+  pinMode(TP_INT_PIN, INPUT);
+  Wire.beginTransmission(GT911_ADDR1);
+  gt911_addr = (Wire.endTransmission() == 0) ? GT911_ADDR1 : GT911_ADDR2;
+}
+
+void disp_flush(lv_disp_drv_t* disp, const lv_area_t* a, lv_color_t* cp) {
+  gfx->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t*)&cp->full, a->x2 - a->x1 + 1, a->y2 - a->y1 + 1);
+  lv_disp_flush_ready(disp);
+}
+
+void touch_read(lv_indev_drv_t*, lv_indev_data_t* d) {
+  Wire.beginTransmission(gt911_addr); Wire.write(0x81); Wire.write(0x4E);
+  if (Wire.endTransmission() != 0 || Wire.requestFrom(gt911_addr, (uint8_t)1) != 1) {
+    d->state = LV_INDEV_STATE_REL; return;
+  }
+  uint8_t st = Wire.read();
+  if ((st & 0x80) && (st & 0x0F) > 0) {
+    Wire.beginTransmission(gt911_addr); Wire.write(0x81); Wire.write(0x50); Wire.endTransmission();
+    if (Wire.requestFrom(gt911_addr, (uint8_t)4) == 4) {
+      uint16_t x = Wire.read() | (Wire.read() << 8);
+      uint16_t y = Wire.read() | (Wire.read() << 8);
+      d->point.x = constrain(x, 0, SCREEN_W - 1);
+      d->point.y = constrain(y, 0, SCREEN_H - 1);
+      d->state = LV_INDEV_STATE_PR;
+    }
+  } else d->state = LV_INDEV_STATE_REL;
+  if (st & 0x80) {
+    Wire.beginTransmission(gt911_addr); Wire.write(0x81); Wire.write(0x4E); Wire.write(0x00); Wire.endTransmission();
+  }
+}
+
+// ===================== BENTO HELPERS =====================
+lv_obj_t* bento_card(lv_obj_t* p, int x, int y, int w, int h, lv_color_t bg = C_BENTO, int r = 16) {
+  lv_obj_t* o = lv_obj_create(p);
+  lv_obj_set_pos(o, x, y); lv_obj_set_size(o, w, h);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_style_bg_color(o, bg, 0);
+  lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(o, r, 0);
+  lv_obj_set_style_border_width(o, 1, 0);
+  lv_obj_set_style_border_color(o, C_BORDER, 0);
+  lv_obj_set_style_pad_all(o, 10, 0);
+  return o;
+}
+
+lv_obj_t* txt_lbl(lv_obj_t* p, const char* s, const lv_font_t* f, lv_color_t c) {
+  lv_obj_t* l = lv_label_create(p);
+  lv_label_set_text(l, s);
+  lv_obj_set_style_text_font(l, f, 0);
+  lv_obj_set_style_text_color(l, c, 0);
+  return l;
+}
+
+lv_obj_t* bento_btn(lv_obj_t* p, int x, int y, int w, int h, const char* txt, lv_color_t bg = C_IDLE) {
+  lv_obj_t* b = lv_btn_create(p);
+  lv_obj_set_pos(b, x, y); lv_obj_set_size(b, w, h);
+  lv_obj_set_style_radius(b, 12, 0);
+  lv_obj_set_style_bg_color(b, bg, 0);
+  lv_obj_set_style_shadow_width(b, 0, 0);
+  lv_obj_set_style_border_width(b, 1, 0);
+  lv_obj_set_style_border_color(b, C_BORDER, 0);
+  lv_obj_t* l = txt_lbl(b, txt, FONT_XS, C_WHITE);
+  lv_obj_center(l);
+  return b;
+}
+
+void go_page(int idx) {
+  for (int i = 0; i < 6; i++) {
+    if (i == idx) {
+      lv_obj_clear_flag(pages[i], LV_OBJ_FLAG_HIDDEN);
+      lv_obj_set_style_bg_color(nav_btns[i], C_RED, 0);
+    } else {
+      lv_obj_add_flag(pages[i], LV_OBJ_FLAG_HIDDEN);
+      lv_obj_set_style_bg_color(nav_btns[i], C_IDLE, 0);
+    }
+  }
+}
+
+// ===================== BUILD 6-PAGE MONOCHROME + RED UI =====================
+void build_ui() {
+  lv_obj_t* scr = lv_scr_act();
+  lv_obj_set_style_bg_color(scr, C_BLACK, 0);
+  lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+  // --- LEFT NAV RAIL (6 Pages) ---
+  lv_obj_t* rail = bento_card(scr, 8, 8, 56, 464, C_BENTO, 18);
+  lv_obj_set_style_pad_all(rail, 6, 0);
+
+  lv_obj_t* qlogo = bento_card(rail, 3, 2, 38, 34, C_RED, 10);
+  lv_obj_set_style_border_width(qlogo, 0, 0); lv_obj_set_style_pad_all(qlogo, 0, 0);
+  lv_obj_center(txt_lbl(qlogo, "Q", FONT_LG, C_WHITE));
+
+  const char* nav_ic[6] = {LV_SYMBOL_HOME, LV_SYMBOL_EYE_OPEN, LV_SYMBOL_IMAGE, LV_SYMBOL_LIST, LV_SYMBOL_CHARGE, LV_SYMBOL_SETTINGS};
+  for (int i = 0; i < 6; i++) {
+    nav_btns[i] = bento_btn(rail, 2, 54 + i * 64, 40, 50, nav_ic[i], C_IDLE);
+    intptr_t pid = i;
+    lv_obj_add_event_cb(nav_btns[i], [](lv_event_t* e) { go_page((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED, (void*)pid);
+  }
+
+  // --- TOP STATUS BAR (Clear Status + WiFi SSID/LAN + Owner) ---
+  lv_obj_t* hdr = bento_card(scr, 72, 8, 720, 48, C_BENTO, 16);
+  lv_obj_set_style_pad_all(hdr, 8, 0);
+  lv_obj_t* htitle = txt_lbl(hdr, "X-Long Q", FONT_LG, C_WHITE);
+  lv_obj_set_pos(htitle, 6, 4);
+
+  box_hdr_state = bento_card(hdr, 120, 2, 168, 28, C_RED, 8);
+  lv_obj_set_style_border_width(box_hdr_state, 0, 0); lv_obj_set_style_pad_all(box_hdr_state, 0, 0);
+  lbl_hdr_state = txt_lbl(box_hdr_state, "DIAM - REM AKTIF", FONT_XS, C_WHITE);
+  lv_obj_center(lbl_hdr_state);
+
+  lbl_hdr_net = txt_lbl(hdr, "WiFi: Connecting...", FONT_XS, C_LGRAY);
+  lv_obj_set_pos(lbl_hdr_net, 310, 8);
+
+  lbl_hdr_owner = txt_lbl(hdr, "Hi, Ray", FONT_XS, C_DGRAY);
+  lv_obj_align(lbl_hdr_owner, LV_ALIGN_RIGHT_MID, -6, 0);
+
+  // Create 6 Page Containers (x=72, y=64, w=720, h=408)
+  for (int i = 0; i < 6; i++) {
+    pages[i] = lv_obj_create(scr);
+    lv_obj_set_pos(pages[i], 72, 64); lv_obj_set_size(pages[i], 720, 408);
+    lv_obj_set_style_bg_opa(pages[i], LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(pages[i], 0, 0);
+    lv_obj_set_style_pad_all(pages[i], 0, 0);
+    lv_obj_clear_flag(pages[i], LV_OBJ_FLAG_SCROLLABLE);
+  }
+
+  // ==================== PAGE 0: OVERVIEW BENTO ====================
+  // Col 1: SLAM + Fusion .ino + DDSM115 Speed (w=286, h=408)
+  lv_obj_t* p0_slam = bento_card(pages[0], 0, 0, 286, 408);
+  txt_lbl(p0_slam, "SLAM & Sensor Fusion", FONT_SM, C_WHITE);
+  lbl_imu_top = txt_lbl(p0_slam, "HB 80ms | IMU 0.0 deg", FONT_XS, C_DGRAY);
+  lv_obj_set_pos(lbl_imu_top, 0, 20);
+
+  lv_obj_t* arena = bento_card(p0_slam, 32, 48, 200, 190, C_SUB, 100);
+  lv_obj_t* r_stop = bento_card(arena, 60, 55, 60, 60, C_SUB, 30);
+  lv_obj_set_style_border_color(r_stop, C_RED, 0);
+  dot_slam_obs = bento_card(arena, 84, 24, 12, 12, C_RED, 6);
+  lv_obj_t* puck = bento_card(arena, 80, 75, 20, 20, C_WHITE, 10);
+  lv_obj_set_style_border_color(puck, C_RED, 0);
+
+  // DDSM115 Speed Box + 4-Sector LiDAR
+  lv_obj_t* sp_box = bento_card(p0_slam, 0, 252, 122, 130, C_SUB, 12);
+  txt_lbl(sp_box, "DDSM115 m/s", FONT_XS, C_DGRAY);
+  lbl_spd = txt_lbl(sp_box, "0.00", FONT_XL, C_WHITE);
+  lv_obj_set_pos(lbl_spd, 0, 26);
+  lbl_rpm = txt_lbl(sp_box, "0 RPM", FONT_XS, C_RED);
+  lv_obj_set_pos(lbl_rpm, 0, 76);
+
+  lbl_lf = txt_lbl(p0_slam, "F: 0.34m", FONT_SM, C_RED);   lv_obj_set_pos(lbl_lf, 136, 260);
+  lbl_lb = txt_lbl(p0_slam, "B: 1.84m", FONT_SM, C_WHITE); lv_obj_set_pos(lbl_lb, 136, 290);
+  lbl_ll = txt_lbl(p0_slam, "L: 0.88m", FONT_SM, C_WHITE); lv_obj_set_pos(lbl_ll, 136, 320);
+  lbl_lr = txt_lbl(p0_slam, "R: 1.12m", FONT_SM, C_WHITE); lv_obj_set_pos(lbl_lr, 136, 350);
+
+  // Col 2: Current Task (#11) + All AI Subsystem Pills (#7) (x=296, w=234, h=408)
+  lv_obj_t* p0_tsk = bento_card(pages[0], 296, 0, 234, 148);
+  txt_lbl(p0_tsk, "AKTIVITAS SEKARANG", FONT_XS, C_DGRAY);
+  lbl_cur_task = txt_lbl(p0_tsk, "Standby Penjaga Ruangan", FONT_SM, C_WHITE);
+  lv_obj_set_pos(lbl_cur_task, 0, 24);
+  lv_label_set_long_mode(lbl_cur_task, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lbl_cur_task, 210);
+  lbl_nxt_task = txt_lbl(p0_tsk, "Next: 22:00 Minum Obat", FONT_XS, C_RED);
+  lv_obj_set_pos(lbl_nxt_task, 0, 92);
+
+  lv_obj_t* p0_svc = bento_card(pages[0], 296, 158, 234, 250);
+  txt_lbl(p0_svc, "Fungsi Sistem", FONT_SM, C_WHITE);
+  lbl_ram_mini = txt_lbl(p0_svc, "Free 7.3G", FONT_XS, C_DGRAY);
+  lv_obj_align(lbl_ram_mini, LV_ALIGN_TOP_RIGHT, 0, 2);
+
+  const char* snames[6] = {"Vision", "Ear", "Wake", "TTS", "Face", "Fusion"};
+  for (int i = 0; i < 6; i++) {
+    svc_pills[i] = bento_card(p0_svc, (i % 2) * 108, 34 + (i / 2) * 64, 100, 54, C_IDLE, 12);
+    txt_lbl(svc_pills[i], snames[i], FONT_XS, C_WHITE);
+    lv_obj_t* onl = txt_lbl(svc_pills[i], "ON", FONT_XS, C_RED);
+    lv_obj_align(onl, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+  }
+
+  // Col 3: Daly BMS + Daily Wh (#6) + Biometric Mini (#10) (x=540, w=180, h=408)
+  lv_obj_t* p0_bms = bento_card(pages[0], 540, 0, 180, 200);
+  txt_lbl(p0_bms, "DALY BMS 8S", FONT_XS, C_DGRAY);
+  lbl_bms_soc = txt_lbl(p0_bms, "85%", FONT_XL, C_WHITE);
+  lv_obj_set_pos(lbl_bms_soc, 0, 26);
+  lbl_bms_w = txt_lbl(p0_bms, "26.5V | 58W", FONT_SM, C_RED);
+  lv_obj_set_pos(lbl_bms_w, 0, 82);
+  lbl_bms_wh = txt_lbl(p0_bms, "Hari ini: 184 Wh", FONT_XS, C_LGRAY);
+  lv_obj_set_pos(lbl_bms_wh, 0, 120);
+
+  lv_obj_t* p0_vit = bento_card(pages[0], 540, 210, 180, 198);
+  txt_lbl(p0_vit, "60GHz & THERMAL", FONT_XS, C_DGRAY);
+  lbl_bpm_mini = txt_lbl(p0_vit, "74 BPM", FONT_XL, C_RED);
+  lv_obj_set_pos(lbl_bpm_mini, 0, 28);
+  lbl_body_mini = txt_lbl(p0_vit, "Tubuh 36.6 C\nNapas 16/mnt", FONT_SM, C_WHITE);
+  lv_obj_set_pos(lbl_body_mini, 0, 88);
+
+  // ==================== PAGE 1: 60GHz VITALS, SLEEP & THERMAL (#10) ====================
+  lv_obj_t* p1_v = bento_card(pages[1], 0, 0, 430, 408);
+  txt_lbl(p1_v, "SEN0623 60GHz Vital & Sleep Radar", FONT_LG, C_WHITE);
+  lbl_vit_subj = txt_lbl(p1_v, "Subjek: Raymond", FONT_SM, C_LGRAY);
+  lv_obj_set_pos(lbl_vit_subj, 0, 30);
+
+  btn_sleep_watch = bento_btn(p1_v, 260, 0, 145, 36, "Watch Sleep: OFF", C_IDLE);
+  lv_obj_add_event_cb(btn_sleep_watch, [](lv_event_t*) {
+    g_sleep_watch = !g_sleep_watch;
+    lv_obj_set_style_bg_color(btn_sleep_watch, g_sleep_watch ? C_RED : C_IDLE, 0);
+    lv_label_set_text(lv_obj_get_child(btn_sleep_watch, 0), g_sleep_watch ? "Watch Sleep: ON" : "Watch Sleep: OFF");
+    queue_post("/api/settings", g_sleep_watch ? "{\"sleep_watch_on\":true}" : "{\"sleep_watch_on\":false}");
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t* vb1 = bento_card(p1_v, 0, 74, 130, 130, C_SUB);
+  txt_lbl(vb1, "JANTUNG", FONT_XS, C_DGRAY);
+  lbl_bpm_big = txt_lbl(vb1, "74", FONT_XL, C_RED); lv_obj_set_pos(lbl_bpm_big, 0, 34);
+  lv_obj_t* vb2 = bento_card(p1_v, 140, 74, 130, 130, C_SUB);
+  txt_lbl(vb2, "NAPAS / MNT", FONT_XS, C_DGRAY);
+  lbl_brpm_big = txt_lbl(vb2, "16", FONT_XL, C_WHITE); lv_obj_set_pos(lbl_brpm_big, 0, 34);
+  lv_obj_t* vb3 = bento_card(p1_v, 280, 74, 130, 130, C_SUB);
+  txt_lbl(vb3, "SLEEP SCORE", FONT_XS, C_DGRAY);
+  lbl_sleep_big = txt_lbl(vb3, "88", FONT_XL, C_WHITE); lv_obj_set_pos(lbl_sleep_big, 0, 34);
+
+  lv_obj_t* p1_t = bento_card(pages[1], 440, 0, 280, 408);
+  txt_lbl(p1_t, "Thermal IR 80x62", FONT_LG, C_WHITE);
+  lbl_thm_body = txt_lbl(p1_t, "Suhu Tubuh: 36.6 C", FONT_SM, C_RED);
+  lv_obj_set_pos(lbl_thm_body, 0, 32);
+  lv_obj_t* thm_box = bento_card(p1_t, 0, 74, 256, 260, C_SUB);
+  lv_obj_center(txt_lbl(thm_box, "MI0802 Thermal Grid\n(Menunggu Modul ESP32)", FONT_XS, C_DGRAY));
+
+  // ==================== PAGE 2: CAMERA DATASET CAPTURE & HAND-SIM RAM (#12, #13) ====================
+  lv_obj_t* p2_c = bento_card(pages[2], 0, 0, 410, 408);
+  txt_lbl(p2_c, "Orbbec YOLO & Latihan Foto", FONT_LG, C_WHITE);
+  txt_lbl(p2_c, "Ambil foto objek langsung ke Jetson dataset_capture/", FONT_XS, C_DGRAY);
+
+  dd_yolo_label = lv_dropdown_create(p2_c);
+  lv_dropdown_set_options(dd_yolo_label, "tissue_box\nmedicine_bottle\nwater_cup\nremote_ac\nglasses\nslippers");
+  lv_obj_set_pos(dd_yolo_label, 0, 64); lv_obj_set_size(dd_yolo_label, 190, 42);
+  lv_obj_set_style_bg_color(dd_yolo_label, C_IDLE, 0);
+  lv_obj_set_style_text_color(dd_yolo_label, C_WHITE, 0);
+
+  lv_obj_t* btn_snap = bento_btn(p2_c, 200, 64, 185, 42, "AMBIL FOTO LATIHAN", C_RED);
+  lv_obj_add_event_cb(btn_snap, [](lv_event_t*) {
+    char lbl[32]; lv_dropdown_get_selected_str(dd_yolo_label, lbl, sizeof(lbl));
+    char body[80]; snprintf(body, sizeof(body), "{\"label\":\"%s\"}", lbl);
+    queue_post("/api/capture_dataset", body);
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lbl_photo_cnt = txt_lbl(p2_c, "Total foto tersimpan: 0", FONT_SM, C_WHITE);
+  lv_obj_set_pos(lbl_photo_cnt, 0, 128);
+
+  // Hand-Simulation Eco-RAM Card (#13)
+  lv_obj_t* p2_h = bento_card(pages[2], 420, 0, 300, 408);
+  txt_lbl(p2_h, "Simulasi Tangan 6-DoF", FONT_LG, C_WHITE);
+  lv_obj_t* hdesc = txt_lbl(p2_h, "Matikan sementara Voice Ear, TTS & unload LLM agar RAM Jetson lega maksimal (~11G) untuk training mandiri tanpa PC.", FONT_XS, C_DGRAY);
+  lv_obj_set_pos(hdesc, 0, 36); lv_label_set_long_mode(hdesc, LV_LABEL_LONG_WRAP); lv_obj_set_width(hdesc, 275);
+
+  lbl_sim_ram = txt_lbl(p2_h, "RAM Free: 7.3 GiB", FONT_XL, C_WHITE);
+  lv_obj_set_pos(lbl_sim_ram, 0, 140);
+
+  btn_hand_sim = bento_btn(p2_h, 0, 310, 276, 56, "AKTIFKAN MODE TRAINING RAM", C_IDLE);
+  lv_obj_add_event_cb(btn_hand_sim, [](lv_event_t*) {
+    bool next_st = !T.hand_sim_mode;
+    queue_post("/api/training_mode", next_st ? "{\"enable\":true}" : "{\"enable\":false}");
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // ==================== PAGE 3: TASKS, ROOMS, FACE ID & SCHEDULE (#11) ====================
+  lv_obj_t* p3_t = bento_card(pages[3], 0, 0, 440, 408);
+  txt_lbl(p3_t, "Perintah Tugas & Navigasi Ruang", FONT_LG, C_WHITE);
+  lbl_task_active = txt_lbl(p3_t, "Aktif: Standby", FONT_XS, C_RED);
+  lv_obj_set_pos(lbl_task_active, 0, 28);
+
+  const char* acts[8] = {"bersih", "memasak", "sapa_tamu", "cek_email", "ruang_a", "ruang_b", "ruang_c", "ruang_d"};
+  const char* albls[8] = {"Bersih2", "Memasak", "Sapa Tamu", "Cek Email", "Ruang A", "Ruang B", "Ruang C", "Ruang D"};
+  for (int i = 0; i < 8; i++) {
+    lv_obj_t* ab = bento_btn(p3_t, (i % 4) * 104, 62 + (i / 4) * 68, 98, 56, albls[i], (i == 3) ? C_RED : C_IDLE);
+    lv_obj_add_event_cb(ab, [](lv_event_t* e) {
+      const char* code = (const char*)lv_event_get_user_data(e);
+      char body[64]; snprintf(body, sizeof(body), "{\"action\":\"%s\"}", code);
+      queue_post("/api/action", body);
+    }, LV_EVENT_CLICKED, (void*)acts[i]);
+  }
+
+  lbl_faces_enrolled = txt_lbl(p3_t, "Wajah Terdaftar: Raymond", FONT_SM, C_LGRAY);
+  lv_obj_set_pos(lbl_faces_enrolled, 0, 224);
+  lv_obj_t* btn_enr = bento_btn(p3_t, 0, 260, 200, 44, "+ Daftarkan Wajah Baru", C_IDLE);
+  lv_obj_add_event_cb(btn_enr, [](lv_event_t*) {
+    queue_post("/api/action", "{\"action\":\"daftar_wajah\",\"param\":\"Keluarga\"}");
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t* p3_s = bento_card(pages[3], 450, 0, 270, 408);
+  txt_lbl(p3_s, "Jadwal Makan & Obat", FONT_LG, C_WHITE);
+  lbl_sched_next = txt_lbl(p3_s, "Sinkron dari Telegram /ingat", FONT_SM, C_LGRAY);
+  lv_obj_set_pos(lbl_sched_next, 0, 42);
+  lv_label_set_long_mode(lbl_sched_next, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lbl_sched_next, 245);
+
+  // ==================== PAGE 4: DALY BMS 8S & DAILY Wh CHART (#6) ====================
+  lv_obj_t* p4_w = bento_card(pages[4], 0, 0, 380, 408);
+  txt_lbl(p4_w, "Konsumsi Harian (7-Hari Wh)", FONT_LG, C_WHITE);
+  lbl_wh_today_big = txt_lbl(p4_w, "Hari Ini: 0.0 Wh", FONT_SM, C_RED);
+  lv_obj_set_pos(lbl_wh_today_big, 0, 28);
+
+  chart_wh = lv_chart_create(p4_w);
+  lv_obj_set_pos(chart_wh, 0, 64); lv_obj_set_size(chart_wh, 354, 280);
+  lv_chart_set_type(chart_wh, LV_CHART_TYPE_BAR);
+  lv_chart_set_point_count(chart_wh, 7);
+  lv_chart_set_range(chart_wh, LV_CHART_AXIS_PRIMARY_Y, 0, 400);
+  lv_obj_set_style_bg_color(chart_wh, C_SUB, 0);
+  lv_obj_set_style_border_color(chart_wh, C_BORDER, 0);
+  ser_wh = lv_chart_add_series(chart_wh, C_RED, LV_CHART_AXIS_PRIMARY_Y);
+
+  lv_obj_t* p4_c = bento_card(pages[4], 390, 0, 330, 408);
+  txt_lbl(p4_c, "Tegangan 8 Sel LiFePO4", FONT_LG, C_WHITE);
+  for (int i = 0; i < 8; i++) {
+    lv_obj_t* cb = bento_card(p4_c, (i % 2) * 154, 44 + (i / 2) * 84, 146, 74, C_SUB, 12);
+    lbl_cells_8[i] = txt_lbl(cb, "C1: 3320 mV", FONT_SM, C_WHITE);
+    lv_obj_center(lbl_cells_8[i]);
+  }
+
+  // ==================== PAGE 5: COMPREHENSIVE SETTINGS (#14) ====================
+  lv_obj_t* p5 = bento_card(pages[5], 0, 0, 720, 408);
+  txt_lbl(p5, "Pengaturan Sistem X-Long Q", FONT_LG, C_WHITE);
+
+  // Pitch Suara: Anak / Dewasa / Orang Tua
+  txt_lbl(p5, "Pitch Suara Q:", FONT_SM, C_LGRAY);
+  lv_obj_set_pos(lv_obj_get_child(p5, -1), 0, 44);
+  const char* p_modes[3] = {"anak", "dewasa", "orang_tua"};
+  const char* p_lbls[3]  = {"Anak-Anak", "Dewasa", "Orang Tua"};
+  for (int i = 0; i < 3; i++) {
+    lv_obj_t* pb = bento_btn(p5, 130 + i * 116, 36, 108, 38, p_lbls[i], i == 1 ? C_RED : C_IDLE);
+    lv_obj_add_event_cb(pb, [](lv_event_t* e) {
+      const char* pm = (const char*)lv_event_get_user_data(e);
+      char b[64]; snprintf(b, sizeof(b), "{\"voice_profile\":\"%s\"}", pm);
+      queue_post("/api/settings", b);
+    }, LV_EVENT_CLICKED, (void*)p_modes[i]);
+  }
+
+  // Ekspresi Wajah Default
+  lv_obj_t* fl = txt_lbl(p5, "Wajah 5\":", FONT_SM, C_LGRAY);
+  lv_obj_set_pos(fl, 0, 100);
+  const char* f_modes[4] = {"idle", "happy", "love", "uwu"};
+  for (int i = 0; i < 4; i++) {
+    lv_obj_t* fb = bento_btn(p5, 130 + i * 96, 92, 88, 38, f_modes[i], C_IDLE);
+    lv_obj_add_event_cb(fb, [](lv_event_t* e) {
+      const char* fm = (const char*)lv_event_get_user_data(e);
+      char b[64]; snprintf(b, sizeof(b), "{\"face_default\":\"%s\"}", fm);
+      queue_post("/api/settings", b);
+    }, LV_EVENT_CLICKED, (void*)f_modes[i]);
+  }
+
+  // Slider DDSM115 Max Speed RPM (30 - 200 RPM)
+  lv_obj_t* rl = txt_lbl(p5, "Max Speed DDSM115 (RPM):", FONT_SM, C_LGRAY);
+  lv_obj_set_pos(rl, 0, 162);
+  lv_obj_t* sl_rpm = lv_slider_create(p5);
+  lv_obj_set_pos(sl_rpm, 230, 164); lv_obj_set_size(sl_rpm, 260, 14);
+  lv_slider_set_range(sl_rpm, 30, 200); lv_slider_set_value(sl_rpm, 120, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(sl_rpm, C_RED, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sl_rpm, C_WHITE, LV_PART_KNOB);
+  lv_obj_add_event_cb(sl_rpm, [](lv_event_t* e) {
+    int v = lv_slider_get_value(lv_event_get_target(e));
+    char b[64]; snprintf(b, sizeof(b), "{\"ddsm_max_rpm\":%d}", v);
+    queue_post("/api/settings", b);
+  }, LV_EVENT_RELEASED, nullptr);
+
+  // Slider Wake Word Threshold (8 - 30 -> 0.008 - 0.030)
+  lv_obj_t* tl = txt_lbl(p5, "Sensitivitas Mic Wake:", FONT_SM, C_LGRAY);
+  lv_obj_set_pos(tl, 0, 218);
+  lv_obj_t* sl_thr = lv_slider_create(p5);
+  lv_obj_set_pos(sl_thr, 230, 220); lv_obj_set_size(sl_thr, 260, 14);
+  lv_slider_set_range(sl_thr, 8, 30); lv_slider_set_value(sl_thr, 14, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(sl_thr, C_RED, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sl_thr, C_WHITE, LV_PART_KNOB);
+  lv_obj_add_event_cb(sl_thr, [](lv_event_t* e) {
+    float thr = lv_slider_get_value(lv_event_get_target(e)) / 1000.0f;
+    char b[64]; snprintf(b, sizeof(b), "{\"mic_threshold\":%.4f}", thr);
+    queue_post("/api/settings", b);
+  }, LV_EVENT_RELEASED, nullptr);
+
+  lv_obj_t* note_cfg = txt_lbl(p5, "Pengaturan WiFi, Nama Pemilik & Admin Telegram juga tersinkron via /api/settings", FONT_XS, C_DGRAY);
+  lv_obj_set_pos(note_cfg, 0, 340);
+
+  go_page(0);
+}
+
+// ===================== UI REFRESH TIMER (CORE 1) =====================
+void refresh_ui(lv_timer_t*) {
+  Telemetry s;
+  if (!xSemaphoreTake(mtx, pdMS_TO_TICKS(10))) return;
+  s = T;
+  xSemaphoreGive(mtx);
+
+  char buf[96];
+  // Header status + network SSID/LAN
+  if (!s.online) {
+    lv_label_set_text(lbl_hdr_state, "JETSON OFFLINE");
+    lv_obj_set_style_bg_color(box_hdr_state, C_RED, 0);
+  } else if (s.motion_ok) {
+    lv_label_set_text(lbl_hdr_state, "BERJALAN AMAN");
+    lv_obj_set_style_bg_color(box_hdr_state, C_WHITE, 0);
+    lv_obj_set_style_text_color(lbl_hdr_state, C_BLACK, 0);
+  } else {
+    lv_label_set_text(lbl_hdr_state, "DIAM - REM AKTIF");
+    lv_obj_set_style_bg_color(box_hdr_state, C_RED, 0);
+    lv_obj_set_style_text_color(lbl_hdr_state, C_WHITE, 0);
+  }
+
+  snprintf(buf, sizeof(buf), "%s: %s (%ddBm)", s.net_type, s.net_ssid, s.net_rssi);
+  lv_label_set_text(lbl_hdr_net, buf);
+  snprintf(buf, sizeof(buf), "Hi, %s", s.owner_nick);
+  lv_label_set_text(lbl_hdr_owner, buf);
+
+  // Page 0: Overview
+  snprintf(buf, sizeof(buf), "HB 80ms | IMU %.1f deg", s.imu_r); lv_label_set_text(lbl_imu_top, buf);
+  snprintf(buf, sizeof(buf), "%.2f", s.speed_ms); lv_label_set_text(lbl_spd, buf);
+  snprintf(buf, sizeof(buf), "%d RPM | %dC", (abs(s.rpm_l) + abs(s.rpm_r)) / 2, s.ddsm_temp); lv_label_set_text(lbl_rpm, buf);
+  snprintf(buf, sizeof(buf), "F: %.2fm", s.f_m); lv_label_set_text(lbl_lf, buf);
+  snprintf(buf, sizeof(buf), "B: %.2fm", s.b_m); lv_label_set_text(lbl_lb, buf);
+  snprintf(buf, sizeof(buf), "L: %.2fm", s.l_m); lv_label_set_text(lbl_ll, buf);
+  snprintf(buf, sizeof(buf), "R: %.2fm", s.r_m); lv_label_set_text(lbl_lr, buf);
+
+  lv_label_set_text(lbl_cur_task, s.cur_task);
+  snprintf(buf, sizeof(buf), "Next: %s", s.nxt_task); lv_label_set_text(lbl_nxt_task, buf);
+  snprintf(buf, sizeof(buf), "Free %.1fG", s.ram_avail); lv_label_set_text(lbl_ram_mini, buf);
+
+  bool flags[6] = {s.svc_vis, s.svc_ear, s.svc_wake, s.svc_tts, s.svc_face, s.svc_fus};
+  for (int i = 0; i < 6; i++) {
+    lv_obj_t* st_l = lv_obj_get_child(svc_pills[i], 1);
+    lv_label_set_text(st_l, flags[i] ? "ON" : "OFF");
+    lv_obj_set_style_text_color(st_l, flags[i] ? C_RED : C_DGRAY, 0);
+  }
+
+  snprintf(buf, sizeof(buf), "%.0f%%", s.soc); lv_label_set_text(lbl_bms_soc, buf);
+  snprintf(buf, sizeof(buf), "%.1fV | %.0fW", s.pack_v, fabs(s.pwr_w)); lv_label_set_text(lbl_bms_w, buf);
+  snprintf(buf, sizeof(buf), "Hari ini: %.0f Wh", s.today_wh); lv_label_set_text(lbl_bms_wh, buf);
+  snprintf(buf, sizeof(buf), "%d BPM", s.bpm); lv_label_set_text(lbl_bpm_mini, buf);
+  snprintf(buf, sizeof(buf), "Tubuh %.1f C\nNapas %d/mnt", s.body_c, s.breath_rpm); lv_label_set_text(lbl_body_mini, buf);
+
+  // Page 1: Vitals
+  snprintf(buf, sizeof(buf), "Subjek: %s", s.subject); lv_label_set_text(lbl_vit_subj, buf);
+  snprintf(buf, sizeof(buf), "%d", s.bpm); lv_label_set_text(lbl_bpm_big, buf);
+  snprintf(buf, sizeof(buf), "%d", s.breath_rpm); lv_label_set_text(lbl_brpm_big, buf);
+  snprintf(buf, sizeof(buf), "%d", s.sleep_score); lv_label_set_text(lbl_sleep_big, buf);
+  snprintf(buf, sizeof(buf), "Suhu Tubuh: %.1f C", s.body_c); lv_label_set_text(lbl_thm_body, buf);
+
+  // Page 2: Camera & Hand-Sim RAM
+  snprintf(buf, sizeof(buf), "Total foto tersimpan: %d", s.captured_photos); lv_label_set_text(lbl_photo_cnt, buf);
+  snprintf(buf, sizeof(buf), "RAM Free: %.1f GiB", s.ram_avail); lv_label_set_text(lbl_sim_ram, buf);
+  lv_obj_set_style_bg_color(btn_hand_sim, s.hand_sim_mode ? C_RED : C_IDLE, 0);
+  lv_label_set_text(lv_obj_get_child(btn_hand_sim, 0), s.hand_sim_mode ? "KEMBALI KE MODE NORMAL" : "AKTIFKAN MODE TRAINING RAM");
+
+  // Page 3: Tasks
+  snprintf(buf, sizeof(buf), "Aktif: %s", s.cur_task); lv_label_set_text(lbl_task_active, buf);
+  snprintf(buf, sizeof(buf), "Wajah Terdaftar: %s", s.faces_str); lv_label_set_text(lbl_faces_enrolled, buf);
+  lv_label_set_text(lbl_sched_next, s.nxt_task);
+
+  // Page 4: Daily Wh & 8S Cells
+  snprintf(buf, sizeof(buf), "Hari Ini: %.1f Wh  |  Beban %.1f W", s.today_wh, fabs(s.pwr_w));
+  lv_label_set_text(lbl_wh_today_big, buf);
+  for (int i = 0; i < 7; i++) lv_chart_set_value_by_id(chart_wh, ser_wh, i, (lv_coord_t)s.days7_wh[i]);
+  lv_chart_refresh(chart_wh);
+  for (int i = 0; i < 8; i++) {
+    snprintf(buf, sizeof(buf), "C%d: %d mV", i + 1, s.cells_mv[i]);
+    lv_label_set_text(lbl_cells_8[i], buf);
+  }
+}
+
+// ===================== CORE 0 NETWORK & API TASK =====================
+void net_worker(void*) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(g_wifi_ssid, g_wifi_pass);
+
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.reconnect();
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      continue;
+    }
+
+    // 1. Dispatch any queued button/slider POST action first
+    PendingPost job;
+    if (xSemaphoreTake(mtx, pdMS_TO_TICKS(20))) {
+      job = PCMD;
+      PCMD.pending = false;
+      xSemaphoreGive(mtx);
+    }
+    if (job.pending) {
+      HTTPClient hp;
+      String u = String("http://") + JETSON_HOST + ":" + String(JETSON_PORT) + String(job.endpoint);
+      if (hp.begin(u)) {
+        hp.addHeader("Content-Type", "application/json");
+        hp.POST((uint8_t*)job.json_body, strlen(job.json_body));
+        hp.end();
+      }
+    }
+
+    // 2. Poll unified /dashboard JSON
+    HTTPClient http;
+    String url = String("http://") + JETSON_HOST + ":" + String(JETSON_PORT) + "/dashboard?demo=1";
+    http.setTimeout(750);
+    if (http.begin(url) && http.GET() == 200) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, http.getStream()) && xSemaphoreTake(mtx, pdMS_TO_TICKS(50))) {
+        T.online = true;
+        strlcpy(T.net_type, doc["net"]["type"] | "WIFI", sizeof(T.net_type));
+        strlcpy(T.net_ssid, doc["net"]["ssid"] | "-", sizeof(T.net_ssid));
+        T.net_rssi = doc["net"]["rssi"] | WiFi.RSSI();
+
+        T.svc_vis  = doc["services"]["vision"] | false;
+        T.svc_ear  = doc["services"]["ear"] | false;
+        T.svc_wake = doc["services"]["wake_word"] | false;
+        T.svc_tts  = doc["services"]["tts"] | false;
+        T.svc_face = doc["services"]["face"] | false;
+        T.svc_fus  = doc["services"]["fusion"] | true;
+
+        T.speed_ms  = doc["ddsm"]["speed_ms"] | 0.0f;
+        T.rpm_l     = doc["ddsm"]["rpm_l"] | 0;
+        T.rpm_r     = doc["ddsm"]["rpm_r"] | 0;
+        T.ddsm_temp = doc["ddsm"]["temp_c"] | 30;
+
+        T.soc      = doc["bms"]["soc_pct"] | 0.0f;
+        T.pack_v   = doc["bms"]["pack_v"] | 0.0f;
+        T.pwr_w    = doc["energy"]["live_draw_w"] | 0.0f;
+        T.today_wh = doc["energy"]["today_wh"] | 0.0f;
+        JsonArray d7 = doc["energy"]["days7"];
+        for (int i = 0; i < 7 && i < (int)d7.size(); i++) T.days7_wh[i] = d7[i]["wh"] | 0.0f;
+        JsonArray cs = doc["bms"]["cells_mv"];
+        for (int i = 0; i < 8 && i < (int)cs.size(); i++) T.cells_mv[i] = cs[i] | 0;
+
+        T.motion_ok = doc["safety"]["motion_ok"] | false;
+        T.imu_r     = doc["safety"]["imu_r"] | 0.0f;
+        T.f_m       = doc["slam"]["f_m"] | -1.0f;
+        T.r_m       = doc["slam"]["r_m"] | -1.0f;
+        T.b_m       = doc["slam"]["b_m"] | -1.0f;
+        T.l_m       = doc["slam"]["l_m"] | -1.0f;
+
+        T.bpm         = doc["vitals_60g"]["bpm"] | 0;
+        T.breath_rpm  = doc["vitals_60g"]["breath_rpm"] | 0;
+        T.sleep_score = doc["vitals_60g"]["sleep_score"] | 0;
+        strlcpy(T.subject, doc["vitals_60g"]["subject"] | "-", sizeof(T.subject));
+        T.body_c      = doc["thermal"]["body_c"] | 0.0f;
+
+        strlcpy(T.cur_task, doc["tasks"]["current"] | "Standby", sizeof(T.cur_task));
+        strlcpy(T.nxt_task, doc["tasks"]["next"] | "-", sizeof(T.nxt_task));
+        T.captured_photos = doc["tasks"]["captured_photos"] | 0;
+        JsonArray ef = doc["tasks"]["enrolled_faces"];
+        if (ef.size() > 0) strlcpy(T.faces_str, ef[0] | "Raymond", sizeof(T.faces_str));
+
+        T.ram_avail     = doc["sys"]["ram_avail_gb"] | 0.0f;
+        T.hand_sim_mode = doc["settings"]["hand_sim_mode"] | false;
+        strlcpy(T.owner_nick, doc["settings"]["owner_nick"] | "Ray", sizeof(T.owner_nick));
+        xSemaphoreGive(mtx);
+      }
+    } else if (xSemaphoreTake(mtx, pdMS_TO_TICKS(20))) {
+      T.online = false;
+      xSemaphoreGive(mtx);
+    }
+    http.end();
+    vTaskDelay(pdMS_TO_TICKS(400));
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  mtx = xSemaphoreCreateMutex();
+  init_panel_io();
+
+  gfx->begin();
+  gfx->fillScreen(0x0000);
+
+  lv_init();
+  buf1 = (lv_color_t*)ps_malloc(SCREEN_W * 120 * sizeof(lv_color_t));
+  buf2 = (lv_color_t*)ps_malloc(SCREEN_W * 120 * sizeof(lv_color_t));
+  lv_disp_draw_buf_init(&draw_buf, buf1, buf2, SCREEN_W * 120);
+
+  static lv_disp_drv_t disp_drv;
+  lv_disp_drv_init(&disp_drv);
+  disp_drv.hor_res  = SCREEN_W;
+  disp_drv.ver_res  = SCREEN_H;
+  disp_drv.flush_cb = disp_flush;
+  disp_drv.draw_buf = &draw_buf;
+  lv_disp_drv_register(&disp_drv);
+
+  static lv_indev_drv_t indev_drv;
+  lv_indev_drv_init(&indev_drv);
+  indev_drv.type    = LV_INDEV_TYPE_POINTER;
+  indev_drv.read_cb = touch_read;
+  lv_indev_drv_register(&indev_drv);
+
+  build_ui();
+  lv_timer_create(refresh_ui, 300, nullptr);
+  xTaskCreatePinnedToCore(net_worker, "net_worker", 8192, nullptr, 1, nullptr, 0);
+}
+
+void loop() {
+  lv_timer_handler();
+  delay(5);
+}

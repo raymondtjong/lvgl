@@ -1,0 +1,165 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --lv-canvas-from: #E5EAF2;
+  --lv-canvas-to: #DCE2EE;
+  --lv-card-top: #FFFFFF;
+  --lv-card-bot: #F6F8FC;
+  --lv-sub: #ECF0F6;
+  --lv-tile: #E6ECF5;
+  --lv-tile-hover: #DAE2EF;
+  --lv-border: rgba(15, 23, 42, 0.11);
+  --lv-border-strong: rgba(15, 23, 42, 0.18);
+  --lv-text: #0F172A;
+  --lv-text-sub: #334155;
+  --lv-text-muted: #526074;
+  --lv-track: rgba(15, 23, 42, 0.12);
+  --lv-gauge-mono-start: #334155;
+  --lv-gauge-mono-end: #0F172A;
+  --lv-kb-bg: #DCE2EE;
+  --lv-kb-key: #FFFFFF;
+  --lv-kb-key-alt: #CBD5E1;
+  --lv-kb-key-border: rgba(15, 23, 42, 0.16);
+}
+
+.dark,
+.lvgl-dark {
+  --lv-canvas-from: #0A0B0F;
+  --lv-canvas-to: #0D0E13;
+  --lv-card-top: #171921;
+  --lv-card-bot: #0E1015;
+  --lv-sub: #0A0B0F;
+  --lv-tile: #1B1D26;
+  --lv-tile-hover: #252834;
+  --lv-border: rgba(255, 255, 255, 0.085);
+  --lv-border-strong: rgba(255, 255, 255, 0.14);
+  --lv-text: #FFFFFF;
+  --lv-text-sub: #D4D4D8;
+  --lv-text-muted: #8E929C;
+  --lv-track: rgba(255, 255, 255, 0.09);
+  --lv-gauge-mono-start: #E4E4E7;
+  --lv-gauge-mono-end: #FFFFFF;
+  --lv-kb-bg: #08080A;
+  --lv-kb-key: #121316;
+  --lv-kb-key-alt: #18191E;
+  --lv-kb-key-border: #26272B;
+}
+
+.lvgl-bright {
+  --lv-canvas-from: #E7ECF4;
+  --lv-canvas-to: #DDE4F0;
+  --lv-card-top: #FFFFFF;
+  --lv-card-bot: #F7F9FC;
+  --lv-sub: #EEF2F8;
+  --lv-tile: #E4EBF5;
+  --lv-tile-hover: #D6E0EE;
+  --lv-border: rgba(15, 23, 42, 0.11);
+  --lv-border-strong: rgba(15, 23, 42, 0.19);
+  --lv-text: #0F172A;
+  --lv-text-sub: #334155;
+  --lv-text-muted: #526074;
+  --lv-track: rgba(15, 23, 42, 0.13);
+  --lv-gauge-mono-start: #334155;
+  --lv-gauge-mono-end: #0F172A;
+  --lv-kb-bg: #D8E0EC;
+  --lv-kb-key: #FFFFFF;
+  --lv-kb-key-alt: #C9D3E3;
+  --lv-kb-key-border: rgba(15, 23, 42, 0.16);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #EEF2F7;
+    color: #0F172A;
+  }
+
+  html.dark {
+    background-color: #090A0D;
+    color: #F4F4F5;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+.lv-screen {
+  background: linear-gradient(135deg, var(--lv-canvas-from), var(--lv-canvas-to));
+  border-color: var(--lv-border-strong);
+  color: var(--lv-text);
+}
+
+.lv-card {
+  background: linear-gradient(180deg, var(--lv-card-top), var(--lv-card-bot));
+  border: 1px solid var(--lv-border);
+  color: var(--lv-text);
+}
+
+.lv-sub {
+  background-color: var(--lv-sub);
+  border: 1px solid var(--lv-border);
+  color: var(--lv-text);
+}
+
+.lv-tile {
+  background-color: var(--lv-tile);
+  border: 1px solid var(--lv-border);
+  color: var(--lv-text);
+}
+
+.lv-tile:hover {
+  background-color: var(--lv-tile-hover);
+}
+
+.lv-input {
+  background-color: var(--lv-sub);
+  color: var(--lv-text);
+  border-color: var(--lv-border-strong);
+}
+
+.lv-input::placeholder {
+  color: var(--lv-text-muted);
+}
+
+.lv-divider {
+  border-color: var(--lv-border);
+}
+
+.lv-text {
+  color: var(--lv-text);
+}
+
+.lv-subtext {
+  color: var(--lv-text-sub);
+}
+
+.lv-muted {
+  color: var(--lv-text-muted);
+}
+
+@keyframes lvgl-cursor-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.lvgl-cursor {
+  animation: lvgl-cursor-blink 1s steps(1, end) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lvgl-cursor {
+    animation: none;
+    opacity: 1;
+  }
+}
